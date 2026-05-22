@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CHASE MASTER</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+#gameWrap { background: #050510; font-family: 'Courier New', monospace; user-select: none; width: 100%; overflow: hidden; }
+#hud { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid rgba(0,245,255,0.2); background: #080818; }
+.hud-val { font-size: 15px; font-weight: bold; }
+.hud-label { font-size: 10px; letter-spacing: 2px; color: #556; text-transform: uppercase; }
+#scoreVal { color: #ffd700; }
+#distVal { color: #00f5ff; }
+#livesVal { color: #ff4466; }
+canvas { display: block; width: 100%; image-rendering: pixelated; }
+#overlay { background: rgba(5,5,16,0.95); display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 32px 24px; text-align: center; min-height: 340px; }
+#overlay h2 { font-size: 28px; font-weight: 900; letter-spacing: 4px; text-transform: uppercase; color: #00f5ff; margin-bottom: 8px; }
+#overlay .sub { color: #99aacc; font-size: 13px; margin-bottom: 24px; line-height: 1.6; }
+#overlay .final { font-size: 22px; color: #ffd700; margin-bottom: 6px; font-weight: bold; }
+#startBtn { background: #00f5ff; color: #050510; border: none; font-family: 'Courier New', monospace; font-size: 14px; font-weight: bold; letter-spacing: 3px; text-transform: uppercase; padding: 12px 36px; cursor: pointer; clip-path: polygon(10px 0%, 100% 0%, calc(100% - 10px) 100%, 0% 100%); margin-top: 8px; }
+#startBtn:hover { background: #ff00c8; color: #fff; }
+#ctrlHint { margin-top: 18px; font-size: 11px; color: #445566; letter-spacing: 1px; line-height: 1.8; }
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <div id="hud">
+    <div><div class="hud-label">Score</div><div class="hud-val" id="scoreVal">0</div></div>
+    <div style="text-align:center"><div class="hud-label">Distance</div><div class="hud-val" id="distVal">0m</div></div>
+    <div style="text-align:right"><div class="hud-label">Lives</div><div class="hud-val" id="livesVal">♥ ♥ ♥</div></div>
+  </div>
+  <div id="overlay">
+    <h2>CHASE MASTER</h2>
+    <p class="sub">Jump over obstacles, collect coins!<br>Don't let the red chaser catch you!</p>
+    <button id="startBtn" onclick="startGame()">▶ START GAME</button>
+    <div id="ctrlHint">
+      KEYBOARD: ↑ / W / Space = Jump &nbsp;|&nbsp; ↓ / S = Slide<br>
+      TOUCH: Tap upper half = Jump &nbsp;|&nbsp; Tap lower half = Slide
+    </div>
+  </div>
+  <canvas id="gc" height="260" style="display:none"></canvas>
+</div>
+
+<script>
+const canvas = document.getElementById('gc');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const scoreEl = document.getElementById('scoreVal');
+const distEl = document.getElementById('distVal');
+const livesEl = document.getElementById('livesVal');
+
+// Canvas dimensions
+const W = 680, H = 260;
+canvas.width = W; canvas.height = H;
+
+// Player stays at fixed X, obstacles come from the RIGHT
+const GROUND = H - 40;         // y-coordinate of the ground line
+const PLAYER_X = 120;          // player's fixed horizontal position
+
+let state, raf;
+
+function initState() {
+  state = {
+    running: false,
+    score: 0,
+    dist: 0,
+    lives: 3,
+    speed: 4,
+    frame: 0,
+    player: {
+      x: PLAYER_X,
+      y: GROUND,
+      vy: 0,
+      jumping: false,
+      sliding: false,
+      slideTimer: 0,
+      w: 28,
+      h: 40
+    },
+    // Chaser starts off-screen far left; won't move until chaserDelay hits 0
+    chaser: { x: -600, y: GROUND },
+    chaserDelay: 300, // ~5 seconds at 60fps before chaser starts moving
+    coins: [],
+    obstacles: [],
+    bgX: 0,
+    buildX: 0,
+    spawnTimer: 60,
+    coinTimer: 30,
+    hitFlash: 0,
+    hitCooldown: 0,  // brief invincibility after a hit
+    doors: [],
+    doorTimer: 420,  // first door appears after ~7 seconds
+    chaserEscapeFlash: 0,  // bright flash when chaser is knocked back
+  };
+}
+
+function startGame() {
+  initState();
+  overlay.style.display = 'none';
+  canvas.style.display = 'block';
+  state.running = true;
+  updateHUD();
+  if (raf) cancelAnimationFrame(raf);
+  loop();
+}
+
+function endGame() {
+  state.running = false;
+  canvas.style.display = 'none';
+  overlay.style.display = 'flex';
+  overlay.innerHTML = `
+    <h2>GAME OVER</h2>
+    <div class="final">Score: ${state.score}</div>
+    <div class="sub">Distance: ${Math.floor(state.dist)}m<br>The chaser got you!</div>
+    <button id="startBtn" onclick="startGame()">▶ PLAY AGAIN</button>
+  `;
+}
+
+function jump(p) {
+  // Allow jump only when on the ground and not sliding
+  if (!p.jumping && !p.sliding) {
+    p.jumping = true;
+    p.vy = -14;  // upward velocity (negative = up in canvas coords)
+  }
+}
+
+function slide(p) {
+  if (!p.jumping) {
+    p.sliding = true;
+    p.slideTimer = 44;
+  }
+}
+
+// Keyboard controls
+document.addEventListener('keydown', e => {
+  if (!state || !state.running) return;
+  if (['ArrowUp', 'w', 'W', ' '].includes(e.key)) { e.preventDefault(); jump(state.player); }
+  if (['ArrowDown', 's', 'S'].includes(e.key)) { e.preventDefault(); slide(state.player); }
+});
+
+// Touch controls
+document.getElementById('gameWrap').addEventListener('touchstart', e => {
+  if (!state || !state.running) return;
+  e.preventDefault();
+  const t = e.touches[0];
+  const rect = canvas.getBoundingClientRect();
+  const relY = t.clientY - rect.top;
+  if (relY < rect.height / 2) jump(state.player); else slide(state.player);
+}, { passive: false });
+
+// Click/mouse controls (for desktop testing)
+document.getElementById('gameWrap').addEventListener('click', e => {
+  if (!state || !state.running) return;
+  const rect = canvas.getBoundingClientRect();
+  const relY = e.clientY - rect.top;
+  if (relY < rect.height / 2) jump(state.player); else slide(state.player);
+});
+
+// Spawn an obstacle on the RIGHT side of the canvas
+function spawnObstacle() {
+  const type = Math.random() < 0.5 ? 'barrier' : 'spike';
+  const h = type === 'barrier' ? 50 : 30;
+  state.obstacles.push({ x: W + 40, type, w: type === 'barrier' ? 22 : 18, h, hit: false });
+}
+
+// Spawn a row of coins on the RIGHT side, at varying heights
+function spawnCoin() {
+  const count = 3 + Math.floor(Math.random() * 4);
+  const baseY = GROUND - 22 - Math.floor(Math.random() * 3) * 28;
+  for (let i = 0; i < count; i++) {
+    state.coins.push({ x: W + 40 + i * 36, y: baseY, collected: false, anim: Math.random() * 6 });
+  }
+}
+
+// Spawn a glowing escape door from the right
+function spawnDoor() {
+  state.doors.push({ x: W + 40, used: false });
+}
+
+function updateHUD() {
+  scoreEl.textContent = state.score;
+  distEl.textContent = Math.floor(state.dist) + 'm';
+  livesEl.textContent = [0, 1, 2].map(i => i < state.lives ? '♥' : '♡').join(' ');
+}
+
+// Hitbox for the player (tighter than the sprite)
+function getPlayerRect() {
+  const p = state.player;
+  const h = p.sliding ? 20 : p.h;
+  const yOff = p.sliding ? p.h - 20 : 0;
+  return { x: p.x + 4, y: p.y - h + yOff, w: p.w - 8, h };
+}
+
+function rectsOverlap(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x &&
+         a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function loop() {
+  if (!state.running) return;
+  state.frame++;
+  state.dist += state.speed / 60;
+  // Gradually speed up
+  state.speed = Math.min(12, 4 + state.dist / 150);
+  const sp = state.speed;
+
+  // --- Player physics ---
+  const p = state.player;
+  p.vy += 0.75;          // gravity pulls down each frame
+  p.y += p.vy;
+  if (p.y >= GROUND) {   // landed on the ground
+    p.y = GROUND;
+    p.vy = 0;
+    p.jumping = false;
+  }
+  if (p.slideTimer > 0) p.slideTimer--; else p.sliding = false;
+  if (state.hitCooldown > 0) state.hitCooldown--;
+
+  // --- Spawn obstacles and coins from the RIGHT ---
+  state.spawnTimer++;
+  const spawnInterval = Math.max(55, 110 - state.dist / 20);
+  if (state.spawnTimer > spawnInterval) { spawnObstacle(); state.spawnTimer = 0; }
+  state.coinTimer++;
+  if (state.coinTimer > 78) { spawnCoin(); state.coinTimer = 0; }
+
+  // --- Spawn doors periodically ---
+  state.doorTimer--;
+  if (state.doorTimer <= 0) { spawnDoor(); state.doorTimer = 480 + Math.floor(Math.random() * 240); }
+
+  // Move doors leftward with the world
+  state.doors.forEach(d => { d.x -= sp; });
+  state.doors = state.doors.filter(d => d.x > -80);
+
+  state.obstacles.forEach(o => { o.x -= sp; });
+  state.coins.forEach(c => { c.x -= sp; c.anim++; });
+
+  // Remove off-screen objects (passed the left edge)
+  state.obstacles = state.obstacles.filter(o => o.x > -80);
+  state.coins = state.coins.filter(c => c.x > -40);
+
+  // --- Chaser: waits for delay, then creeps rightward slowly ---
+  if (state.chaserDelay > 0) {
+    state.chaserDelay--;
+  } else {
+    const chaserSpeed = sp * 0.10; // slow creep — real pressure only builds late game
+    state.chaser.x += chaserSpeed;
+  }
+  // If chaser reaches the player → game over
+  if (state.chaser.x >= p.x - 8) {
+    state.lives = 0;
+    setTimeout(endGame, 200);
+    return;
+  }
+
+  // --- Background parallax scrolls LEFT ---
+  state.bgX = (state.bgX + sp * 0.4) % 2000;
+  state.buildX = (state.buildX + sp * 0.6) % 1200;
+
+  // --- Collision detection ---
+  const pr = getPlayerRect();
+
+  // Obstacle hits
+  state.obstacles.forEach(o => {
+    if (o.hit || state.hitCooldown > 0) return;
+    const oy = GROUND - o.h;
+    if (rectsOverlap(pr, { x: o.x, y: oy, w: o.w, h: o.h })) {
+      o.hit = true;
+      state.lives--;
+      state.hitFlash = 20;
+      state.hitCooldown = 60;  // ~1 second invincibility
+      updateHUD();
+      if (state.lives <= 0) { setTimeout(endGame, 200); return; }
+    }
+  });
+
+  // Coin collection
+  state.coins.forEach(c => {
+    if (c.collected) return;
+    if (rectsOverlap(pr, { x: c.x, y: c.y - 8, w: 16, h: 16 })) {
+      c.collected = true;
+      state.score += 10;
+      updateHUD();
+    }
+  });
+
+  // Door — touching it blasts the chaser far back
+  state.doors.forEach(d => {
+    if (d.used) return;
+    // Door hitbox: 28px wide, 56px tall, sitting on the ground
+    if (rectsOverlap(pr, { x: d.x + 4, y: GROUND - 56, w: 28, h: 56 })) {
+      d.used = true;
+      state.chaser.x = -700;      // fling chaser far off-screen
+      state.chaserDelay = 300;    // re-apply the 5-second freeze
+      state.chaserEscapeFlash = 30;
+      state.score += 50;          // bonus points for escaping
+      updateHUD();
+    }
+  });
+
+  draw();
+  raf = requestAnimationFrame(loop);
+}
+
+// Draw the city skyline background
+function drawBuildings(offset) {
+  const buildings = [
+    { x: 0,    w: 70,  h: 80  }, { x: 90,   w: 50,  h: 110 }, { x: 160,  w: 90,  h: 60  },
+    { x: 270,  w: 55,  h: 95  }, { x: 345,  w: 80,  h: 70  }, { x: 445,  w: 60,  h: 100 },
+    { x: 525,  w: 100, h: 55  }, { x: 645,  w: 55,  h: 88  }, { x: 720,  w: 75,  h: 72  },
+    { x: 815,  w: 90,  h: 65  }, { x: 925,  w: 55,  h: 98  }, { x: 1000, w: 80,  h: 60  },
+    { x: 1100, w: 70,  h: 85  },
+  ];
+  buildings.forEach(b => {
+    let bx = (b.x + offset) % 1200;
+    if (bx > W + 100) bx -= 1200;
+    const by = GROUND - b.h - 10;
+    ctx.fillStyle = '#0a0a1e';
+    ctx.fillRect(bx, by, b.w, b.h);
+    ctx.strokeStyle = '#1a1a3a'; ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, b.w, b.h);
+    // Windows (random lit / dark)
+    for (let wy = by + 10; wy < by + b.h - 10; wy += 18) {
+      for (let wx = bx + 8; wx < bx + b.w - 12; wx += 28) {
+        const lit = Math.random() > 0.05;
+        ctx.fillStyle = lit ? (Math.random() > 0.4 ? '#ffee6688' : '#66eeff88') : '#111120';
+        ctx.fillRect(wx, wy, 16, 10);
+      }
+    }
+  });
+}
+
+// Draw a stick-figure runner sprite
+function drawRunner(x, y, sliding, frame, color, faceColor) {
+  const runCycle = Math.floor(frame / 6) % 4;
+  const bodyH = sliding ? 14 : 28;
+  const bodyY = sliding ? y - 14 : y - 36;
+
+  // Head (hidden when sliding)
+  if (!sliding) {
+    ctx.fillStyle = color;
+    ctx.fillRect(x + 7, y - 52, 14, 14);
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 1;
+    ctx.strokeRect(x + 7, y - 52, 14, 14);
+    ctx.fillStyle = faceColor;
+    ctx.fillRect(x + 9, y - 51, 10, 10);
+  }
+
+  // Body
+  ctx.fillStyle = color;
+  ctx.fillRect(x + 4, bodyY, 20, bodyH);
+
+  // Arms & legs
+  const legSwing = [[-6, 0], [-3, 4], [0, 0], [3, -4]][runCycle];
+  const legY = y - 8;
+
+  if (!sliding) {
+    // Legs
+    ctx.strokeStyle = color; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x + 10, legY); ctx.lineTo(x + 10 + legSwing[0], legY + 14); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 18, legY); ctx.lineTo(x + 18 - legSwing[0], legY + 14); ctx.stroke();
+    // Arms
+    ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(x + 8,  bodyY + 6); ctx.lineTo(x + 8  - legSwing[0] * 0.5, bodyY + 16); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x + 20, bodyY + 6); ctx.lineTo(x + 20 + legSwing[0] * 0.5, bodyY + 16); ctx.stroke();
+  } else {
+    // Sliding: legs stretched out flat
+    ctx.strokeStyle = color; ctx.lineWidth = 5; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x + 4, y); ctx.lineTo(x + 32, y); ctx.stroke();
+  }
+}
+
+function draw() {
+  // Clear
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#050510';
+  ctx.fillRect(0, 0, W, H);
+
+  // Scrolling stars
+  for (let i = 0; i < 60; i++) {
+    const sx = (i * 137 + state.frame * 0.3) % W;
+    const sy = (i * 97) % (GROUND - 80);
+    ctx.fillStyle = i % 3 === 0 ? 'rgba(200,220,255,0.6)' : 'rgba(200,220,255,0.2)';
+    ctx.fillRect(sx, sy, 1, 1);
+  }
+
+  // City skyline
+  drawBuildings(state.buildX);
+
+  // Speed lines (diagonal streaks for motion feel)
+  for (let i = 0; i < 5; i++) {
+    const lx = (state.bgX * 2 + i * 200) % (W + 100) - 50;
+    ctx.strokeStyle = i % 2 === 0 ? 'rgba(0,245,255,0.08)' : 'rgba(255,0,200,0.06)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(lx, 0); ctx.lineTo(lx - 40, GROUND); ctx.stroke();
+  }
+
+  // Ground
+  ctx.fillStyle = '#0d0d28';
+  ctx.fillRect(0, GROUND - 5, W, H - GROUND + 5);
+  ctx.strokeStyle = '#00f5ff'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, GROUND); ctx.lineTo(W, GROUND); ctx.stroke();
+  // Dashed lane marking
+  ctx.strokeStyle = 'rgba(0,245,255,0.2)'; ctx.lineWidth = 1;
+  ctx.setLineDash([20, 30]);
+  for (let lx = -(state.frame * state.speed * 0.5 % 50); lx < W; lx += 50) {
+    ctx.beginPath(); ctx.moveTo(lx, GROUND + 15); ctx.lineTo(lx + 20, GROUND + 15); ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  // --- Obstacles (coming from the right) ---
+  state.obstacles.forEach(o => {
+    if (o.hit) return;
+    const oy = GROUND - o.h;
+    if (o.type === 'barrier') {
+      ctx.fillStyle = '#ff4400';
+      ctx.fillRect(o.x, oy, o.w, o.h);
+      ctx.strokeStyle = '#ff8844'; ctx.lineWidth = 1.5;
+      ctx.strokeRect(o.x, oy, o.w, o.h);
+      ctx.fillStyle = '#ff8844';
+      ctx.fillRect(o.x + 4, oy + 6,        o.w - 8, 6);
+      ctx.fillRect(o.x + 4, oy + o.h - 16, o.w - 8, 6);
+    } else {
+      // Spike triangle
+      ctx.fillStyle = '#ff0066';
+      const cx = o.x + o.w / 2;
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      ctx.lineTo(cx + o.w / 2, oy + o.h);
+      ctx.lineTo(cx - o.w / 2, oy + o.h);
+      ctx.closePath(); ctx.fill();
+      ctx.strokeStyle = '#ff66aa'; ctx.lineWidth = 1; ctx.stroke();
+    }
+  });
+
+  // --- Coins ---
+  state.coins.forEach(c => {
+    if (c.collected) return;
+    const cx = c.x + 8;
+    const cy = c.y + Math.sin(c.anim * 0.1) * 3;
+    ctx.fillStyle = '#ffd700';
+    ctx.beginPath(); ctx.arc(cx, cy, 8, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#ffaa00'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = '#ffaa00';
+    ctx.font = 'bold 9px Courier New'; ctx.textAlign = 'center';
+    ctx.fillText('$', cx, cy + 3);
+    ctx.textAlign = 'left';
+  });
+
+  // --- Escape Doors ---
+  state.doors.forEach(d => {
+    if (d.used) return;
+    const dx = d.x;
+    const dw = 36, dh = 58;
+    const dy = GROUND - dh;
+    // Door frame glow
+    ctx.shadowColor = '#00ff88';
+    ctx.shadowBlur = 16;
+    ctx.strokeStyle = '#00ff88';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(dx, dy, dw, dh);
+    ctx.shadowBlur = 0;
+    // Door fill (dark with neon sheen)
+    ctx.fillStyle = '#001a0d';
+    ctx.fillRect(dx + 2, dy + 2, dw - 4, dh - 4);
+    // Animated inner glow pulse
+    const pulse = 0.4 + 0.3 * Math.sin(state.frame * 0.1);
+    ctx.fillStyle = `rgba(0,255,136,${pulse * 0.25})`;
+    ctx.fillRect(dx + 2, dy + 2, dw - 4, dh - 4);
+    // Door knob
+    ctx.fillStyle = '#00ff88';
+    ctx.beginPath(); ctx.arc(dx + dw - 8, dy + dh / 2, 3, 0, Math.PI * 2); ctx.fill();
+    // Label
+    ctx.fillStyle = '#00ff88';
+    ctx.font = 'bold 8px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('EXIT', dx + dw / 2, dy - 6);
+    ctx.textAlign = 'left';
+  });
+
+  // --- Chaser (left side, creeping toward player) ---
+  const ch = state.chaser;
+  // Only draw if on screen
+  if (ch.x > -60) {
+    drawRunner(ch.x, ch.y, false, state.frame + 10, '#cc1133', '#ff6655');
+    ctx.fillStyle = '#ff0033';
+    ctx.font = 'bold 11px Courier New';
+    ctx.fillText('!', ch.x + 12, ch.y - 58);
+  }
+
+  // --- Player ---
+  const p = state.player;
+  // Blink during invincibility window
+  const showPlayer = state.hitCooldown === 0 || Math.floor(state.hitCooldown / 6) % 2 === 0;
+  if (showPlayer) {
+    drawRunner(p.x, p.y, p.sliding, state.frame, '#00f5ff', '#ffcc88');
+  }
+
+  // --- Danger overlay when chaser is close ---
+  const chaserDist = p.x - ch.x;
+  const dangerRatio = Math.max(0, 1 - chaserDist / 180);
+  if (dangerRatio > 0) {
+    ctx.fillStyle = `rgba(255,0,0,${dangerRatio * 0.08})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = `rgba(255,0,0,${dangerRatio * 0.4})`;
+    ctx.lineWidth = 4;
+    ctx.strokeRect(2, 2, W - 4, H - 4);
+  }
+
+  // --- Hit flash (white screen punch) ---
+  if (state.hitFlash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${state.hitFlash / 20 * 0.35})`;
+    ctx.fillRect(0, 0, W, H);
+    state.hitFlash--;
+  }
+
+  // --- Escape flash (green burst when door is used) ---
+  if (state.chaserEscapeFlash > 0) {
+    ctx.fillStyle = `rgba(0,255,136,${state.chaserEscapeFlash / 30 * 0.45})`;
+    ctx.fillRect(0, 0, W, H);
+    // "+50 ESCAPED!" text
+    const alpha = Math.min(1, state.chaserEscapeFlash / 15);
+    ctx.fillStyle = `rgba(0,255,136,${alpha})`;
+    ctx.font = 'bold 20px Courier New';
+    ctx.textAlign = 'center';
+    ctx.fillText('⚡ ESCAPED! +50', W / 2, H / 2 - 10);
+    ctx.textAlign = 'left';
+    state.chaserEscapeFlash--;
+  }
+
+  // --- Chaser proximity bar (bottom-left) ---
+  const barMax = 120;
+  const barW = Math.min(barMax, Math.max(0, chaserDist / 1.5));
+  ctx.fillStyle = 'rgba(5,5,16,0.75)';
+  ctx.fillRect(8, H - 32, barMax + 8, 24);
+  ctx.fillStyle = chaserDist < 60 ? '#ff2244' : chaserDist < 130 ? '#ffaa00' : '#00f5ff';
+  ctx.fillRect(12, H - 28, barW, 14);
+  ctx.strokeStyle = 'rgba(0,245,255,0.3)'; ctx.lineWidth = 1;
+  ctx.strokeRect(12, H - 28, barMax, 14);
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.font = '9px Courier New';
+  ctx.fillText('CHASER DIST', 12, H - 32);
+}
+
+initState();
+</script>
+</body>
+</html>
